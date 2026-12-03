@@ -228,20 +228,19 @@ class SmartTrackerService : AccessibilityService() {
         @Volatile var isOverlayShowing = false
         @Volatile var overlayShownTime = 0L
 
+        @Volatile var hasActiveOverlaySession = false
+
         fun checkIsOverlayShowing(): Boolean {
+            if (com.goldenminute.catalyst.ui.MindfulnessOverlayActivity.isShowing()) {
+                isOverlayShowing = true
+                return true
+            }
             if (isOverlayShowing) {
-                // If the overlay activity is definitely not active/showing anymore, auto-reset
-                if (!com.goldenminute.catalyst.ui.MindfulnessOverlayActivity.isShowing()) {
-                    if (System.currentTimeMillis() - overlayShownTime > 1500L) {
-                        isOverlayShowing = false
-                        overlayShownTime = 0L
-                        return false
-                    }
-                }
-                // Failsafe: if overlay has been marked showing for >15s without dismissal, auto-reset
-                if (System.currentTimeMillis() - overlayShownTime > 15_000L) {
+                val elapsed = System.currentTimeMillis() - overlayShownTime
+                if (elapsed > 1500L) {
                     isOverlayShowing = false
                     overlayShownTime = 0L
+                    hasActiveOverlaySession = false
                     return false
                 }
                 return true
@@ -249,7 +248,7 @@ class SmartTrackerService : AccessibilityService() {
             return false
         }
 
-        // State for Instagram Reels doomscrolling detection (header disappearance/reappearance/continued scroll)
+        // State for Instagram Reels doomscrolling detection
         @Volatile var lastInstagramReelsHeaderVisible: Boolean? = null
         @Volatile var lastReelsDoomscrollTriggerTime: Long = 0L
         @Volatile var lastReelSignature: String = ""
@@ -270,8 +269,11 @@ class SmartTrackerService : AccessibilityService() {
         @Volatile var lastInspirationMarkedTime: Long = 0L
         @Volatile var lastInspirationReelCounter: Long = 0L
 
-        val shownDialogReelSignatures: MutableSet<String> = java.util.Collections.synchronizedSet(LinkedHashSet())
-        val inspiredReelSignatures: MutableSet<String> = java.util.Collections.synchronizedSet(LinkedHashSet())
+        val doomscrollDetector = ReelsDoomscrollDetector(isSameReelFn = ::isSameReel)
+        val shownDialogReelSignatures: MutableSet<String>
+            get() = doomscrollDetector.shownReelSignatures
+        val inspiredReelSignatures: MutableSet<String>
+            get() = doomscrollDetector.inspiredReelSignatures
 
         fun recordShownReel(signature: String) {
             if (signature.isEmpty()) return
@@ -391,6 +393,7 @@ class SmartTrackerService : AccessibilityService() {
 
         fun onReelMarkedInspiration() {
             val currentReel = activeReelSignature.ifEmpty { lastDialogReelSignature }
+            doomscrollDetector.onIntentionalSelected(currentReel)
             ignoredReelSignature = currentReel
             ignoredReelCounter = reelScrollCounter
             isInspirationActiveForCurrentReel = true
@@ -399,6 +402,7 @@ class SmartTrackerService : AccessibilityService() {
             lastInspirationReelCounter = reelScrollCounter
             lastDialogReelCounter = reelScrollCounter
             isCurrentReelMarkedDoomscroll = false
+            currentReelDoomscrollStartTime = 0L
             overlayDismissedTime = System.currentTimeMillis()
 
             if (currentReel.isNotEmpty() && !currentReel.startsWith("reel_")) {
@@ -411,13 +415,19 @@ class SmartTrackerService : AccessibilityService() {
                 recordInspiredReel(activeReelSignature)
             }
 
-            Log.d(TAG, "Reel marked as inspiration: '$ignoredReelSignature' (counter: $ignoredReelCounter). Suppressing alerts for this video.")
+            Log.d(TAG, "Reel marked as inspiration: '$ignoredReelSignature' (counter: $ignoredReelCounter). Suppressing alerts ONLY for this video.")
         }
 
         fun onMindfulnessDismissed() {
+            val now = System.currentTimeMillis()
+            val wasActive = hasActiveOverlaySession || isOverlayShowing
             isOverlayShowing = false
             overlayShownTime = 0L
-            overlayDismissedTime = System.currentTimeMillis()
+            hasActiveOverlaySession = false
+            if (wasActive) {
+                overlayDismissedTime = now
+                doomscrollDetector.onDialogDismissed(now)
+            }
             pendingDoomscrollTargetReel = ""
             lastReelsDoomscrollTriggerTime = 0L
             if (lastDialogReelSignature.isNotEmpty() && !lastDialogReelSignature.startsWith("reel_")) {
@@ -437,14 +447,30 @@ class SmartTrackerService : AccessibilityService() {
         fun resetDoomscrollSession() {
             currentSessionDoomscrollWastedMs = 0L
             hasUserAcknowledgedDoomscrolling = false
+            isCurrentReelMarkedDoomscroll = false
+            currentReelDoomscrollStartTime = 0L
             Log.d(TAG, "Doomscroll session reset. currentSessionDoomscrollWastedMs = 0")
         }
 
         fun onDoomscrollingMarked(context: Context, packageName: String) {
+            doomscrollDetector.onDoomscrollingAcknowledged()
             hasUserAcknowledgedDoomscrolling = true
             isCurrentReelMarkedDoomscroll = true
             currentReelDoomscrollStartTime = System.currentTimeMillis()
             Log.d(TAG, "Reel marked as doomscrolling! Started tracking watch time.")
+        }
+
+        fun getOverlayDisplayWastedMs(nowMs: Long = System.currentTimeMillis()): Long {
+            val activeVideoMs = if (isCurrentReelMarkedDoomscroll && currentReelDoomscrollStartTime > 0L) {
+                (nowMs - currentReelDoomscrollStartTime).coerceAtLeast(0L)
+            } else 0L
+            val accumulated = currentSessionDoomscrollWastedMs + activeVideoMs
+            val sessionElapsed = doomscrollDetector.getElapsedReelsSessionMs(nowMs)
+            return if (hasUserAcknowledgedDoomscrolling && accumulated > 0L) {
+                accumulated
+            } else {
+                maxOf(accumulated, sessionElapsed)
+            }
         }
 
         fun finalizeCurrentDoomscrollVideo(context: Context) {
@@ -557,6 +583,28 @@ class SmartTrackerService : AccessibilityService() {
             while (true) {
                 delay(3000L)
                 try {
+                    // Check Instagram Reels liveness (catches gesture-home exits without window change events)
+                    if (doomscrollDetector.inReelsSession && !checkIsOverlayShowing()) {
+                        val activeRoot = try { rootInActiveWindow } catch (_: Exception) { null }
+                        val activePkg = activeRoot?.packageName?.toString()
+                        try { activeRoot?.recycle() } catch (_: Exception) { }
+                        if (!activePkg.isNullOrEmpty() &&
+                            activePkg != "com.instagram.android" &&
+                            activePkg != "com.goldenminute.catalyst" &&
+                            !isIgnoredTransientPackage(activePkg)
+                        ) {
+                            Log.d(TAG, "Liveness: left Instagram for $activePkg; finalizing Reels session.")
+                            lastPackageName = activePkg
+                            currentAppPackage = activePkg
+                            pendingDoomscrollJob?.cancel()
+                            pendingDoomscrollJob = null
+                            doomscrollDetector.clearAllSessionHistory()
+                            finalizeCurrentDoomscrollVideo(applicationContext)
+                            resetDoomscrollSession()
+                            com.goldenminute.catalyst.ui.MindfulnessOverlayActivity.dismissIfShowing()
+                        }
+                    }
+
                     if (!TimerStateManager.isTimerRunning.value) continue
                     val activeTaskId = TimerStateManager.activeTaskId.value
                     if (activeTaskId == -1) continue
@@ -755,18 +803,15 @@ class SmartTrackerService : AccessibilityService() {
                     lastDialogReelSignature = ""
                     lastDialogReelCounter = 0L
                     activeReelSignature = ""
-                    // Note: shownDialogReelSignatures and inspiredReelSignatures are preserved
+                    doomscrollDetector.onLeaveReels()
                     finalizeCurrentDoomscrollVideo(applicationContext)
                     resetDoomscrollSession()
                     com.goldenminute.catalyst.ui.MindfulnessOverlayActivity.dismissIfShowing()
                 } else if (packageName == "com.instagram.android" && clickedSection == "Reels") {
                     val now = System.currentTimeMillis()
-                    if (isDoomscrollingAlertEnabled && !checkIsOverlayShowing() && now - overlayDismissedTime > 1500L) {
-                        reelScrollCounter++
-                        val reelId = "reel_$reelScrollCounter"
-                        lastReelSignature = reelId
-                        Log.i(TAG, "Switched to Reels tab via click: scheduling alert for initial reel ($reelId)")
-                        scheduleDoomscrollingOverlay(packageName, reelId)
+                    if (isDoomscrollingAlertEnabled && !checkIsOverlayShowing()) {
+                        doomscrollDetector.onEnterReels(now)
+                        Log.i(TAG, "Switched to Reels tab via click: started Reels session monitoring.")
                     }
                 }
                 updateDistractingTracking(packageName, clickedSection)
@@ -801,6 +846,7 @@ class SmartTrackerService : AccessibilityService() {
                     ignoredReelSignature = ""
                     ignoredReelCounter = 0L
                     isInspirationActiveForCurrentReel = false
+                    doomscrollDetector.clearAllSessionHistory()
                     finalizeCurrentDoomscrollVideo(applicationContext)
                     resetDoomscrollSession()
                     pendingDoomscrollJob?.cancel()
@@ -819,32 +865,20 @@ class SmartTrackerService : AccessibilityService() {
                         val detectedSection = detectSection(rootNode, packageName)
                         currentSection = detectedSection
                         currentSectionStartTime = System.currentTimeMillis()
-                        // On app switch TO Instagram, check if we landed directly in Reels
+                        // On app switch TO Instagram, initialize Reels monitoring only if verified Reels screen
                         val now = System.currentTimeMillis()
                         if (packageName == "com.instagram.android" && detectedSection == "Reels"
-                            && isDoomscrollingAlertEnabled && !checkIsOverlayShowing()
-                            && lastReelSignature.isEmpty()
-                            && now - overlayDismissedTime > 1500L) {
+                            && isDoomscrollingAlertEnabled && !checkIsOverlayShowing()) {
                             val screenHeight = applicationContext.resources.displayMetrics.heightPixels
                             val screenWidth = applicationContext.resources.displayMetrics.widthPixels
-                            val sig = extractReelSignature(rootNode, screenWidth, screenHeight)
-                            if (sig.isNotEmpty()) {
-                                if ((isInspirationActiveForCurrentReel && isSameReel(sig, ignoredReelSignature))
-                                    || (lastDialogReelSignature.isNotEmpty() && isSameReel(sig, lastDialogReelSignature))
-                                    || inspiredReelSignatures.any { isSameReel(it, sig) }
-                                    || shownDialogReelSignatures.any { isSameReel(it, sig) }) {
-                                    Log.d(TAG, "Entered Reels (app switch): reel matches inspired/shown reel, skipping alert.")
-                                    return@launch
+                            if (isInstagramReelsScreen(rootNode, screenWidth, screenHeight)) {
+                                val sig = extractReelSignature(rootNode, screenWidth, screenHeight)
+                                if (sig.isNotEmpty()) {
+                                    activeReelSignature = sig
                                 }
-                                activeReelSignature = sig
-                            } else if (isInspirationActiveForCurrentReel) {
-                                return@launch
+                                doomscrollDetector.onEnterReels(now, sig)
+                                Log.i(TAG, "Entered Instagram Reels (app switch): started Reels session monitoring.")
                             }
-                            reelScrollCounter++
-                            val reelId = "reel_$reelScrollCounter"
-                            lastReelSignature = reelId
-                            Log.i(TAG, "Entered Instagram Reels (app switch): scheduling alert for initial reel ($reelId)")
-                            scheduleDoomscrollingOverlay(packageName, reelId)
                         }
                         rootNode.recycle()
                     } else {
@@ -871,32 +905,37 @@ class SmartTrackerService : AccessibilityService() {
                         if (detectedSection != previousSection && detectedSection != "Unknown") {
                             checkSectionChange(packageName, detectedSection)
                         }
-                        // Detect transition INTO Reels section
                         val nowTransition = System.currentTimeMillis()
+                        val screenHeight = applicationContext.resources.displayMetrics.heightPixels
+                        val screenWidth = applicationContext.resources.displayMetrics.widthPixels
                         if (packageName == "com.instagram.android" && detectedSection == "Reels"
-                            && (previousSection != "Reels" || lastReelSignature.isEmpty())
-                            && isDoomscrollingAlertEnabled && !checkIsOverlayShowing()
-                            && nowTransition - overlayDismissedTime > 1500L) {
-                            val screenHeight = applicationContext.resources.displayMetrics.heightPixels
-                            val screenWidth = applicationContext.resources.displayMetrics.widthPixels
-                            val sig = extractReelSignature(rootNode, screenWidth, screenHeight)
-                            if (sig.isNotEmpty()) {
-                                if ((isInspirationActiveForCurrentReel && isSameReel(sig, ignoredReelSignature))
-                                    || (lastDialogReelSignature.isNotEmpty() && isSameReel(sig, lastDialogReelSignature))
-                                    || inspiredReelSignatures.any { isSameReel(it, sig) }
-                                    || shownDialogReelSignatures.any { isSameReel(it, sig) }) {
-                                    Log.d(TAG, "Navigated to Reels: reel matches inspired/shown reel, skipping alert.")
-                                    return@launch
+                            && isDoomscrollingAlertEnabled && !checkIsOverlayShowing()) {
+                            if (isInstagramReelsScreen(rootNode, screenWidth, screenHeight)) {
+                                val sig = extractReelSignature(rootNode, screenWidth, screenHeight)
+                                if (sig.isNotEmpty()) {
+                                    activeReelSignature = sig
                                 }
-                                activeReelSignature = sig
-                            } else if (isInspirationActiveForCurrentReel) {
-                                return@launch
+                                if (!doomscrollDetector.inReelsSession) {
+                                    doomscrollDetector.onEnterReels(nowTransition, sig)
+                                    Log.i(TAG, "Navigated to Reels section: started Reels session monitoring.")
+                                } else {
+                                    doomscrollDetector.updateLiveReelSignature(sig)
+                                }
                             }
-                            reelScrollCounter++
-                            val reelId = "reel_$reelScrollCounter"
-                            lastReelSignature = reelId
-                            Log.i(TAG, "Navigated to Reels section: scheduling alert for initial reel ($reelId)")
-                            scheduleDoomscrollingOverlay(packageName, reelId)
+                        } else if (packageName == "com.instagram.android" && detectedSection != "Reels"
+                            && detectedSection != "Unknown" && !checkIsOverlayShowing()
+                            && nowTransition - overlayDismissedTime > 1000L) {
+                            if (doomscrollDetector.inReelsSession) {
+                                pendingDoomscrollJob?.cancel()
+                                pendingDoomscrollJob = null
+                                lastInstagramReelsHeaderVisible = null
+                                lastReelSignature = ""
+                                activeReelSignature = ""
+                                doomscrollDetector.onLeaveReels()
+                                finalizeCurrentDoomscrollVideo(applicationContext)
+                                resetDoomscrollSession()
+                                com.goldenminute.catalyst.ui.MindfulnessOverlayActivity.dismissIfShowing()
+                            }
                         }
                         rootNode.recycle()
                     }
@@ -905,8 +944,7 @@ class SmartTrackerService : AccessibilityService() {
         }
 
         // Dedicated fast handler for Instagram Reels scroll events.
-        // This bypasses the isCurrentlyChecking throttle so scroll events are NEVER dropped.
-        // Scroll events are the canonical reel-transition signal — each swipe = new reel.
+        // This bypasses the isCurrentlyChecking throttle so vertical reel swipes are NEVER dropped.
         if (event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED
             && packageName == "com.instagram.android"
             && isDoomscrollingAlertEnabled
@@ -924,31 +962,58 @@ class SmartTrackerService : AccessibilityService() {
                 !eventClass.contains("HorizontalScrollView") &&
                 !eventClass.contains("EditText")) {
 
+                val screenHeight = applicationContext.resources.displayMetrics.heightPixels
+                val screenWidth = applicationContext.resources.displayMetrics.widthPixels
+                var isNestedSmallScroll = false
+                val sourceNode = try { event.source } catch (_: Exception) { null }
+                if (sourceNode != null) {
+                    val srcRect = android.graphics.Rect()
+                    try {
+                        sourceNode.getBoundsInScreen(srcRect)
+                        if (srcRect.height() in 1 until (screenHeight * 0.45f).toInt()) {
+                            isNestedSmallScroll = true
+                        }
+                    } catch (_: Exception) { }
+                    try { sourceNode.recycle() } catch (_: Exception) { }
+                }
+
                 val now = System.currentTimeMillis()
-                // Ignore scroll events during the overlay dismissal settling period (touch release)
-                if (now - overlayDismissedTime >= 600L && now - lastReelScrollEventTime >= 600L) {
+                // Ignore nested small scrolls and events during the overlay dismissal settling period
+                if (!isNestedSmallScroll && now - overlayDismissedTime >= 600L && now - lastReelScrollEventTime >= 600L) {
                     // CRITICAL: Positively verify the active screen is ACTUALLY Instagram Reels!
-                    // Never rely solely on lastSelectedBottomNavSection which bleeds into Notifications/DMs/Profile!
                     val rootNode = rootInActiveWindow
                     var isReels = false
+                    var liveSig = ""
                     if (rootNode != null) {
-                        val screenHeight = applicationContext.resources.displayMetrics.heightPixels
-                        val screenWidth = applicationContext.resources.displayMetrics.widthPixels
                         isReels = isInstagramReelsScreen(rootNode, screenWidth, screenHeight)
+                        if (isReels) {
+                            liveSig = extractReelSignature(rootNode, screenWidth, screenHeight)
+                        }
                         rootNode.recycle()
-                    }
-                    if (!isReels && (currentSection == "Reels" || lastSelectedBottomNavSection["com.instagram.android"] == "Reels")) {
-                        isReels = true
                     }
 
                     if (isReels) {
                         lastReelScrollEventTime = now
-                        reelScrollCounter++
                         finalizeCurrentDoomscrollVideo(applicationContext)
+                        if (hasUserAcknowledgedDoomscrolling) {
+                            isCurrentReelMarkedDoomscroll = true
+                            currentReelDoomscrollStartTime = now
+                        }
+
+                        doomscrollDetector.onReelSwiped(now, liveSig)
+                        reelScrollCounter = doomscrollDetector.totalReelsSwipes
                         val reelId = "reel_$reelScrollCounter"
                         lastReelSignature = reelId
-                        Log.i(TAG, "Reels scroll detected (counter=$reelScrollCounter): checking alert for $reelId")
-                        scheduleDoomscrollingOverlay(packageName, reelId)
+                        if (liveSig.isNotEmpty()) {
+                            activeReelSignature = liveSig
+                        }
+
+                        if (doomscrollDetector.shouldSchedulePostSwipeEvaluation(now)) {
+                            Log.i(TAG, "Reels swipe #$reelScrollCounter passed pre-check: scheduling post-settle evaluation for $reelId")
+                            scheduleDoomscrollingOverlay(packageName, reelId)
+                        } else {
+                            Log.d(TAG, "Reels swipe #$reelScrollCounter recorded (phase=${doomscrollDetector.phase}, swipes=${doomscrollDetector.swipesInCurrentPhase})")
+                        }
                     }
                 }
             }
@@ -979,7 +1044,7 @@ class SmartTrackerService : AccessibilityService() {
                                         lastInstagramReelsHeaderVisible = null
                                         lastReelSignature = ""
                                         activeReelSignature = ""
-                                        // Preserve shown/inspired reel history across section flickers
+                                        doomscrollDetector.onLeaveReels()
                                         finalizeCurrentDoomscrollVideo(applicationContext)
                                         resetDoomscrollSession()
                                         com.goldenminute.catalyst.ui.MindfulnessOverlayActivity.dismissIfShowing()
@@ -991,9 +1056,16 @@ class SmartTrackerService : AccessibilityService() {
                             if (packageName == "com.instagram.android" && detectedSection == "Reels" && !checkIsOverlayShowing()) {
                                 val screenHeight = applicationContext.resources.displayMetrics.heightPixels
                                 val screenWidth = applicationContext.resources.displayMetrics.widthPixels
-                                val sig = extractReelSignature(rootNode, screenWidth, screenHeight)
-                                if (sig.isNotEmpty()) {
-                                    activeReelSignature = sig
+                                if (isInstagramReelsScreen(rootNode, screenWidth, screenHeight)) {
+                                    val sig = extractReelSignature(rootNode, screenWidth, screenHeight)
+                                    if (!doomscrollDetector.inReelsSession) {
+                                        doomscrollDetector.onEnterReels(System.currentTimeMillis(), sig)
+                                    } else if (sig.isNotEmpty()) {
+                                        doomscrollDetector.updateLiveReelSignature(sig)
+                                    }
+                                    if (sig.isNotEmpty()) {
+                                        activeReelSignature = sig
+                                    }
                                 }
                             }
                             rootNode.recycle()
@@ -1666,6 +1738,21 @@ class SmartTrackerService : AccessibilityService() {
             return false
         }
 
+        // B2. Comment bottom sheet / drawer or modal sheet over Reels
+        if (findNodeByViewIdContains(root, "comment_thread") != null ||
+            findNodeByViewIdContains(root, "layout_comment_thread") != null ||
+            findNodeByViewIdContains(root, "comment_composer") != null ||
+            findNodeByViewIdContains(root, "igds_bottom_sheet") != null) {
+            return false
+        }
+
+        // B3. Direct Messages / Chat threads
+        if (findNodeByViewIdContains(root, "direct_thread") != null ||
+            findNodeByViewIdContains(root, "message_list") != null ||
+            findNodeByViewIdContains(root, "inbox_refreshable") != null) {
+            return false
+        }
+
         // C. Notifications / Activity screen (Strictly excluded)
         if (isInstagramNotificationsScreen(root, visibleTexts, allText, allDescs)) {
             return false
@@ -1699,7 +1786,7 @@ class SmartTrackerService : AccessibilityService() {
             return false
         }
 
-        // 2. POSITIVE MATCHES:
+        // 2. POSITIVE MATCHES (require live structural evidence — never sticky tab memory):
         // A. Specific Reels viewer container IDs (ONLY viewer IDs, not generic "clips" which matches clips_editor)
         if (findNodeByViewIdContains(root, "clips_viewer") != null ||
             findNodeByViewIdContains(root, "layout_clips_viewer") != null ||
@@ -1714,12 +1801,9 @@ class SmartTrackerService : AccessibilityService() {
             return true
         }
 
-        // C. Bottom Navigation actively indicates Reels tab is selected or was selected
+        // C. Bottom Navigation actively indicates Reels tab is currently selected
         val bottomSection = detectInstagramBottomNavSection(root, screenWidth, screenHeight)
         if (bottomSection == "Reels") {
-            return true
-        }
-        if (lastSelectedBottomNavSection["com.instagram.android"] == "Reels") {
             return true
         }
 
@@ -2059,11 +2143,7 @@ class SmartTrackerService : AccessibilityService() {
                 val screenWidth = applicationContext.resources.displayMetrics.widthPixels
 
                 // Live screen verification: Must be strictly Instagram Reels!
-                val isReels = isInstagramReelsScreen(rootNode, screenWidth, screenHeight) ||
-                    ((currentSection == "Reels" || lastSelectedBottomNavSection["com.instagram.android"] == "Reels")
-                     && !isInstagramNotificationsScreen(rootNode, emptyList(), "", "")
-                     && !isInstagramProfileScreen(rootNode, emptyList(), "", "")
-                     && !hasVisibleEditText(rootNode))
+                val isReels = isInstagramReelsScreen(rootNode, screenWidth, screenHeight)
 
                 if (!isReels) {
                     Log.d(TAG, "Active screen is not Instagram Reels. Aborting overlay.")
@@ -2088,48 +2168,22 @@ class SmartTrackerService : AccessibilityService() {
                     }
                 }
 
-                // 1. Check if user is still on the inspired reel!
-                if (isInspirationActiveForCurrentReel) {
-                    val hasSwipedPast = reelScrollCounter > lastInspirationReelCounter
-                    val matchesInspiration = (currentScreenSig.isNotEmpty() && ignoredReelSignature.isNotEmpty() && isSameReel(currentScreenSig, ignoredReelSignature))
-
-                    if (!hasSwipedPast || matchesInspiration) {
-                        Log.d(TAG, "User still on inspiration reel (swipedPast=$hasSwipedPast, matchesInspiration=$matchesInspiration). Skipping overlay.")
-                        return@launch
-                    }
-
-                    // The user has swiped past the inspired reel to a new reel!
-                    Log.d(TAG, "User swiped past inspiration reel (counter=$reelScrollCounter > lastInspiration=$lastInspirationReelCounter). Clearing inspiration lock.")
-                    isInspirationActiveForCurrentReel = false
-                    ignoredReelSignature = ""
-                }
-
-                // 2. Check if current reel was EVER marked as inspiration in this session (e.g. scrolled back up to it)
-                if (currentScreenSig.isNotEmpty() && inspiredReelSignatures.any { isSameReel(it, currentScreenSig) }) {
-                    Log.d(TAG, "Current reel ($currentScreenSig) is in inspiredReelSignatures set. Skipping overlay.")
+                val evalNow = System.currentTimeMillis()
+                val evaluation = doomscrollDetector.evaluateAlertTrigger(evalNow, currentScreenSig)
+                if (!evaluation.shouldTrigger) {
+                    Log.d(TAG, "Skipping doomscrolling alert: ${evaluation.reason}")
                     return@launch
                 }
 
-                // 3. Prevent duplicate dialog on the SAME reel!
-                if (reelScrollCounter == lastDialogReelCounter && lastDialogReelCounter > 0L) {
-                    Log.d(TAG, "Already showed dialog for reel counter $reelScrollCounter. Skipping duplicate overlay.")
-                    return@launch
-                }
-                if (currentScreenSig.isNotEmpty() && lastDialogReelSignature.isNotEmpty() && isSameReel(currentScreenSig, lastDialogReelSignature)) {
-                    Log.d(TAG, "Current reel signature matches last dialog reel ($currentScreenSig). Skipping duplicate overlay.")
-                    return@launch
-                }
-                if (currentScreenSig.isNotEmpty() && shownDialogReelSignatures.any { isSameReel(it, currentScreenSig) }) {
-                    Log.d(TAG, "Current reel was already shown previously ($currentScreenSig). Skipping duplicate overlay.")
-                    return@launch
-                }
+                val resolvedSig = currentScreenSig.ifEmpty { reelId }
+                doomscrollDetector.onAlertTriggered(resolvedSig)
 
-                lastDialogReelCounter = reelScrollCounter
-                lastDialogReelSignature = currentScreenSig.ifEmpty { reelId }
-                activeReelSignature = currentScreenSig.ifEmpty { reelId }
-                lastReelsDoomscrollTriggerTime = System.currentTimeMillis()
+                lastDialogReelCounter = doomscrollDetector.totalReelsSwipes
+                lastDialogReelSignature = resolvedSig
+                activeReelSignature = resolvedSig
+                lastReelsDoomscrollTriggerTime = evalNow
 
-                Log.i(TAG, "Showing doomscrolling alert dialog for reel: ${lastDialogReelSignature.take(50)}")
+                Log.i(TAG, "Showing doomscrolling alert dialog for reel: ${lastDialogReelSignature.take(50)} (${evaluation.reason})")
                 launchMindfulnessOverlay(packageName, "Reels")
             }
         }
@@ -2603,6 +2657,7 @@ class SmartTrackerService : AccessibilityService() {
         // Prevent double-launch
         if (checkIsOverlayShowing()) return
         isOverlayShowing = true
+        hasActiveOverlaySession = true
         overlayShownTime = System.currentTimeMillis()
 
         // Set a minimum cooldown (30s) to prevent rapid re-triggering of performMindfulnessCheck
@@ -2622,7 +2677,7 @@ class SmartTrackerService : AccessibilityService() {
             putExtra("EXTRA_APP_NAME", appName)
             putExtra("EXTRA_SECTION_NAME", section)
             putExtra("EXTRA_PACKAGE_NAME", packageName)
-            putExtra("EXTRA_TOTAL_DOOMSCROLL_MS", currentSessionDoomscrollWastedMs)
+            putExtra("EXTRA_TOTAL_DOOMSCROLL_MS", getOverlayDisplayWastedMs())
             putExtra("EXTRA_LANGUAGE", currentAppLanguage)
             putExtra("EXTRA_SHOW_HIGH_PRIORITY_TASKS", false)
         }

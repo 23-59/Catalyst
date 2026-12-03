@@ -105,7 +105,7 @@ class MindfulnessOverlayActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
-        if (isFinishing) {
+        if (!isChangingConfigurations) {
             dismissOverlay()
         }
     }
@@ -174,7 +174,6 @@ class MindfulnessOverlayActivity : ComponentActivity() {
                                     if (extraPackageName == "com.instagram.android" || sectionName == "Reels") {
                                         SmartTrackerService.onReelMarkedInspiration()
                                         SmartTrackerService.resetDistractingTimeForApp(extraPackageName)
-                                        SmartTrackerService.setMindfulnessCooldown(extraPackageName, 15 * 60 * 1000L)
                                         dismissOverlay()
                                     } else {
                                         SmartTrackerService.resetDoomscrollSession()
@@ -190,8 +189,10 @@ class MindfulnessOverlayActivity : ComponentActivity() {
                                     // Do NOT dismiss here; the dialog flips to show high priority tasks and the Got It button
                                 },
                                 onTaskSelected = { task ->
-                                    TimerStateManager.autoStartTask(task.id)
+                                    SmartTrackerService.finalizeCurrentDoomscrollVideo(applicationContext)
+                                    SmartTrackerService.doomscrollDetector.onLeaveReels()
                                     SmartTrackerService.resetDoomscrollSession()
+                                    TimerStateManager.autoStartTask(task.id)
                                     val launchIntent = packageManager.getLaunchIntentForPackage("com.goldenminute.catalyst")?.apply {
                                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                                     }

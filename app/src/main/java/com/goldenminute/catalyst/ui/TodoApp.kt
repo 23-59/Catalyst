@@ -7842,7 +7842,7 @@ fun MindfulnessCheckDialog(
 
     // Total accumulated wasted time counter (today's previous wasted time + current dialog elapsed time)
     val initialWastedSec = remember(totalWastedMs) { totalWastedMs / 1000L }
-    val overlayStartTime = remember { com.goldenminute.catalyst.service.SmartTrackerService.overlayShownTime.takeIf { it > 0L } ?: System.currentTimeMillis() }
+    val overlayStartTime = remember(totalWastedMs) { com.goldenminute.catalyst.service.SmartTrackerService.overlayShownTime.takeIf { it > 0L } ?: System.currentTimeMillis() }
     var dialogElapsedSec by remember { mutableStateOf(0L) }
     LaunchedEffect(overlayStartTime) {
         while (true) {
